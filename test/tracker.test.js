@@ -835,13 +835,24 @@ test('catalog panel labels reference semantics and retains overflow and Unknown 
   const elements = {};
   const document = {
     body: new FakeElement('body'), readyState: 'complete',
-    createElement: tag => new FakeElement(tag),
-    getElementById: id => elements[id] || (elements[id] = {
-      innerText: '', setAttribute() {}, addEventListener() {}, classList: { add() {}, remove() {} }
-    }),
+    createElement: tag => {
+      const element = new FakeElement(tag);
+      element.style = {};
+      element.getBoundingClientRect = () => {
+        const left = Number.parseFloat(element.style.left) || 0;
+        const top = Number.parseFloat(element.style.top) || 0;
+        const width = element.id === 'chatgpt-token-usage-details' ? 312 : 160;
+        const height = element.id === 'chatgpt-token-usage-details' ? 400 : 40;
+        return { left, top, width, height, right: left + width, bottom: top + height };
+      };
+      return element;
+    },
+    getElementById: id => elements[id] || (elements[id] = Object.assign(new FakeElement('span'), {
+      id, setAttribute() {}, addEventListener() {}
+    })),
     addEventListener() {}, querySelectorAll: () => [], querySelector: () => null
   };
-  const window = { addEventListener() {} };
+  const window = { innerWidth: 1280, innerHeight: 800, addEventListener() {} };
   runScript('content.js', {
     window, document, MutationObserver: class { observe() {} }, Intl, console: { log() {} }
   }, source => source.replace('})();', `;window.__meterTestApi = {
@@ -880,6 +891,103 @@ test('catalog panel labels reference semantics and retains overflow and Unknown 
   assert.match(panel.innerHTML, /Context limit unknown · percentage unavailable/);
   assert.doesNotMatch(panel.innerHTML, /Catalog reference|gpt-token-guard/);
   assert.equal(api.contextWarning(unknown), '');
+});
+
+test('badge click threshold, pointer drag, clamping, persistence, restore and panel placement', () => {
+  function harness(savedValue = null) {
+    const storage = new Map(savedValue ? [['context-window-meter-badge-position', savedValue]] : []);
+    const elements = new Map();
+    const listeners = new Map();
+    const document = {
+      body: new FakeElement('body'), readyState: 'complete',
+      createElement: tag => {
+        const element = new FakeElement(tag);
+        element.style = {};
+        element.getBoundingClientRect = () => {
+          const size = element.id === 'chatgpt-token-usage-details' ? [312, 400] : [160, 40];
+          const left = Number.parseFloat(element.style.left) || (element.id === 'chatgpt-token-usage-details' ? 0 : window.innerWidth - 64 - size[0]);
+          const top = Number.parseFloat(element.style.top) || (element.id === 'chatgpt-token-usage-details' ? 0 : window.innerHeight - 16 - size[1]);
+          return { left, top, width: size[0], height: size[1], right: left + size[0], bottom: top + size[1] };
+        };
+        element.setPointerCapture = id => { element.captured = id; };
+        element.hasPointerCapture = id => element.captured === id;
+        element.releasePointerCapture = () => { element.captured = null; };
+        element.addEventListener = (name, fn) => {
+          const group = listeners.get(element) || {};
+          (group[name] ||= []).push(fn);
+          listeners.set(element, group);
+        };
+        element.setAttribute = () => {};
+        const append = document.body.appendChild.bind(document.body);
+        document.body.appendChild = child => { append(child); elements.set(child.id, child); };
+        return element;
+      },
+      getElementById: id => elements.get(id) || null,
+      addEventListener() {}, querySelectorAll: () => [], querySelector: () => null
+    };
+    const window = { innerWidth: 1000, innerHeight: 700, addEventListener: (name, fn) => { listeners.set(window, { ...(listeners.get(window) || {}), [name]: [fn] }); } };
+    const sessionStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
+    runScript('content.js', { window, document, sessionStorage, MutationObserver: class { observe() {} }, Intl, console: { log() {} } }, source =>
+      source.replace('})();', ';window.__test = { updateWidgetUI, openDetails() { isCardOpen = true; renderDetailsCard(); }, get isCardOpen() { return isCardOpen; } };})();'));
+    const badge = document.body.children[0];
+    const dispatch = (name, event) => (listeners.get(badge)?.[name] || []).forEach(fn => fn(event));
+    const pointer = (x, y, extra = {}) => ({ button: 0, pointerId: 1, clientX: x, clientY: y, preventDefault() { this.prevented = true; }, stopPropagation() {}, ...extra });
+    window.__test.updateWidgetUI({ totalTokens: 20, limit: null, percentage: null, leftPercent: null, remainingTokens: null, modelSlug: 'test', modelSource: 'backend', dataSource: 'backend', breakdown: {} });
+    return { badge, document, window, storage, dispatch, pointer, listeners };
+  }
+
+  const h = harness();
+  assert.equal(h.badge.style.left, undefined, 'initial position remains CSS bottom-right');
+  h.dispatch('pointerdown', h.pointer(800, 660));
+  h.dispatch('pointermove', h.pointer(803, 660));
+  h.dispatch('pointerup', h.pointer(803, 660));
+  h.dispatch('click', h.pointer(803, 660));
+  assert.equal(h.window.__test.isCardOpen, true, 'movement under 6px remains a click');
+
+  h.dispatch('pointerdown', h.pointer(800, 660));
+  const drag = h.pointer(810, 670);
+  h.dispatch('pointermove', drag);
+  assert.equal(drag.prevented, true);
+  assert.equal(h.badge.style.left, '786px');
+  assert.equal(h.badge.style.top, '654px');
+  h.dispatch('pointerup', drag);
+  h.dispatch('click', drag);
+  assert.equal(h.window.__test.isCardOpen, false, 'drag-generated click is suppressed');
+  assert.deepEqual(JSON.parse(h.storage.get('context-window-meter-badge-position')), { x: 786, y: 654 });
+
+  h.badge.style.left = '999px';
+  h.badge.style.top = '999px';
+  h.listeners.get(h.window).resize[0]();
+  assert.equal(h.badge.style.left, '840px');
+  assert.equal(h.badge.style.top, '660px');
+
+  const restored = harness(JSON.stringify({ x: 400, y: 300 }));
+  assert.equal(restored.badge.style.left, '400px');
+  assert.equal(restored.badge.style.top, '300px');
+  restored.window.__test.updateWidgetUI({ totalTokens: 21, limit: null, percentage: null, leftPercent: null, remainingTokens: null, modelSlug: 'test', modelSource: 'backend', dataSource: 'backend', breakdown: {} });
+  assert.equal(restored.badge.style.left, '400px', 'data updates preserve placement');
+  restored.dispatch('pointerdown', restored.pointer(410, 310));
+  restored.dispatch('pointermove', restored.pointer(420, 320));
+  restored.dispatch('pointercancel', restored.pointer(420, 320));
+  restored.dispatch('pointermove', restored.pointer(450, 350));
+  assert.equal(restored.badge.style.left, '410px', 'pointer cancellation ends drag');
+
+  const invalid = harness(JSON.stringify({ x: -1, y: 900 }));
+  assert.equal(invalid.badge.style.left, undefined, 'invalid saved coordinates retain CSS default');
+  invalid.badge.style.left = '8px';
+  invalid.badge.style.top = '640px';
+  invalid.window.__test.openDetails();
+  const bottomCard = invalid.document.body.children.find(element => element.id === 'chatgpt-token-usage-details');
+  assert.equal(bottomCard.style.top, '240px', 'bottom badge opens above using measured panel height');
+  assert.equal(bottomCard.style.left, '8px');
+
+  restored.window.innerHeight = 700;
+  restored.badge.style.left = '8px';
+  restored.badge.style.top = '8px';
+  restored.window.__test.openDetails();
+  const card = restored.document.body.children.find(element => element.id === 'chatgpt-token-usage-details');
+  assert.equal(card.style.left, '8px');
+  assert.equal(card.style.top, '64px', 'top badge opens panel below using its measured height');
 });
 
 test('ignores DOM mutations made by the tracker widget', () => {

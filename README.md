@@ -4,6 +4,8 @@ Personal enhanced fork of [joostmbakker/context-window-meter](https://github.com
 
 The primary badge shows **Context XX% left** against the model's reference window. Click it for the estimated mapping size, reference percentage, detected model, context-limit provenance, and category breakdown. These values are estimates from the active conversation mapping and model references; they are not OpenAI's runtime token accounting.
 
+The existing context badge can be dragged freely within the browser viewport. Its position is remembered for the current tab session.
+
 > Independent project — not affiliated with, endorsed by, or sponsored by OpenAI. "ChatGPT" is a trademark of OpenAI.
 
 ## Why

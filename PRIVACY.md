@@ -19,6 +19,9 @@ remain in page memory only and are never sent to another service.
 
 All of this happens in your browser tab, in memory, while the tab is open.
 
+The extension saves only the draggable badge's viewport coordinates in the
+current tab's `sessionStorage`; the position is not synced or written to disk.
+
 The extension may also read ChatGPT's existing same-origin model catalog GET
 responses for reference metadata. It retains only the supported model slug and
 validated `max_tokens` reference value, plus the latest aggregate token statistics

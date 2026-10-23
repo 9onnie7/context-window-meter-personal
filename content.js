@@ -7,6 +7,10 @@
   // never shows a 0% that looks like a real reading.
   let status = 'loading';
   let emptyStateTimer = null;
+  let dragState = null;
+  let suppressBadgeClick = false;
+  const BADGE_POSITION_KEY = 'context-window-meter-badge-position';
+  const DRAG_THRESHOLD = 6;
 
   const EMPTY_STATE_DELAY_MS = 7000;
   const CATALOG_REFERENCE_TOOLTIP = "This value comes from ChatGPT's model catalog max_tokens field. It is a reference, not verified per-session runtime context telemetry.";
@@ -180,8 +184,18 @@
     document.body.appendChild(widgetContainer);
     document.body.appendChild(detailsCard);
 
+    restoreBadgePosition();
+    widgetContainer.addEventListener('pointerdown', startBadgeDrag);
+    widgetContainer.addEventListener('pointermove', moveBadgeDrag);
+    widgetContainer.addEventListener('pointerup', endBadgeDrag);
+    widgetContainer.addEventListener('pointercancel', endBadgeDrag);
+
     widgetContainer.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (suppressBadgeClick) {
+        suppressBadgeClick = false;
+        return;
+      }
       isCardOpen = !isCardOpen;
       renderDetailsCard();
     });
@@ -208,6 +222,107 @@
       }, EMPTY_STATE_DELAY_MS);
     }
   }
+
+  function clampBadgePosition(x, y, width, height) {
+    return {
+      x: Math.max(0, Math.min(window.innerWidth - width, x)),
+      y: Math.max(0, Math.min(window.innerHeight - height, y))
+    };
+  }
+
+  function saveBadgePosition(position) {
+    try {
+      sessionStorage.setItem(BADGE_POSITION_KEY, JSON.stringify(position));
+    } catch (error) {
+      // Storage can be unavailable in restricted page contexts.
+    }
+  }
+
+  function placeBadge(x, y, persist = true) {
+    const rect = widgetContainer.getBoundingClientRect();
+    const position = clampBadgePosition(x, y, rect.width, rect.height);
+    widgetContainer.style.left = `${position.x}px`;
+    widgetContainer.style.top = `${position.y}px`;
+    widgetContainer.style.right = 'auto';
+    widgetContainer.style.bottom = 'auto';
+    if (persist) saveBadgePosition(position);
+    if (isCardOpen) renderDetailsCard();
+    return position;
+  }
+
+  function restoreBadgePosition() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(BADGE_POSITION_KEY));
+      if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y) || saved.x < 0 || saved.y < 0 ||
+          saved.x >= window.innerWidth || saved.y >= window.innerHeight) return;
+      placeBadge(saved.x, saved.y, false);
+    } catch (error) {
+      // Keep the original CSS bottom-right position when no valid position exists.
+    }
+  }
+
+  function startBadgeDrag(event) {
+    if (event.button !== 0) return;
+    const rect = widgetContainer.getBoundingClientRect();
+    dragState = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      moved: false
+    };
+    widgetContainer.setPointerCapture?.(event.pointerId);
+  }
+
+  function moveBadgeDrag(event) {
+    if (!dragState || dragState.pointerId !== event.pointerId) return;
+    const dx = event.clientX - dragState.startX;
+    const dy = event.clientY - dragState.startY;
+    if (!dragState.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+    if (!dragState.moved) {
+      dragState.moved = true;
+      if (isCardOpen) {
+        isCardOpen = false;
+        detailsCard.classList.add('hidden');
+      }
+    }
+    event.preventDefault();
+    placeBadge(event.clientX - dragState.offsetX, event.clientY - dragState.offsetY);
+  }
+
+  function endBadgeDrag(event) {
+    if (!dragState || dragState.pointerId !== event.pointerId) return;
+    if (dragState.moved) suppressBadgeClick = true;
+    if (widgetContainer.hasPointerCapture?.(event.pointerId)) widgetContainer.releasePointerCapture(event.pointerId);
+    dragState = null;
+  }
+
+  function positionDetailsCard() {
+    const badge = widgetContainer.getBoundingClientRect();
+    const gap = 16;
+    const spaceAbove = badge.top;
+    const spaceBelow = window.innerHeight - badge.bottom;
+    const naturalCard = detailsCard.getBoundingClientRect();
+    const above = spaceAbove >= naturalCard.height + gap || spaceAbove > spaceBelow;
+    detailsCard.style.maxHeight = `${Math.max(0, (above ? spaceAbove : spaceBelow) - gap)}px`;
+    detailsCard.style.overflowY = 'auto';
+    const card = detailsCard.getBoundingClientRect();
+    const left = badge.left + badge.width / 2 > window.innerWidth / 2;
+    const x = Math.max(0, Math.min(window.innerWidth - card.width, left ? badge.right - card.width : badge.left));
+    const y = above ? Math.max(0, badge.top - Math.min(card.height, spaceAbove - gap)) : badge.bottom + gap;
+    detailsCard.style.left = `${x}px`;
+    detailsCard.style.top = `${Math.max(0, Math.min(window.innerHeight - card.height, y))}px`;
+    detailsCard.style.right = 'auto';
+    detailsCard.style.bottom = 'auto';
+    detailsCard.style.transformOrigin = `${left ? 'right' : 'left'} ${above ? 'bottom' : 'top'}`;
+  }
+
+  window.addEventListener('resize', () => {
+    if (!widgetContainer || !widgetContainer.style.left) return;
+    const rect = widgetContainer.getBoundingClientRect();
+    placeBadge(rect.left, rect.top);
+  });
 
   function setStatus(next) {
     status = next;
@@ -424,6 +539,7 @@
         <button id="gpt-token-close-btn" type="button">Close</button>
       </div>
     `;
+    positionDetailsCard();
 
     document.getElementById('gpt-token-close-btn')?.addEventListener('click', (e) => {
       e.stopPropagation();
