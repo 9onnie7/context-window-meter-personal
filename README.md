@@ -68,19 +68,23 @@ is a documented ChatGPT product reference, **not** a per-session runtime limit
 and **not** the GPT-5.6 Sol API's 1.05M context window, which is API capability
 and is deliberately not used as the ChatGPT Web reference.
 
-### GPT-6 Thinking model catalog reference
+### Dynamic ChatGPT model catalog references
 
 In real Windows Chrome observations supplied by the user, the ordinary ChatGPT
-Chat model catalog reported `gpt-6-thinking.max_tokens = 262144`. Version 1.1.6
-reads successful existing same-origin `/backend-api/models` GET responses and
-uses a valid, exactly matched value as **ChatGPT model catalog · max_tokens**
+Chat model catalog reported `max_tokens: 262144` for both GPT-6 Thinking
+(`gpt-6-thinking`) and GPT-6.2 Thinking (`gpt-6-2-thinking`). Version 1.1.8 reads
+successful existing same-origin `/backend-api/models` GET responses and matches
+valid records by exact slug as **ChatGPT model catalog · max_tokens**
 (`catalog-reference`). The observed number is not a hardcoded fallback.
+Future Chat models can use this same path if the catalog structure remains
+compatible and the backend slug has a valid exact match.
 
 The field's precise runtime semantics are unverified: this is not an official
 Plus context-window guarantee or per-session runtime telemetry. The panel shows
 mapping size relative to the catalog reference and "Runtime context unavailable".
-Missing or invalid Chat catalog entries remain Unknown. Work/Codex `*-wm` entries
-and the GPT-6 API's 1.05M context size are not used as Chat references.
+Missing or invalid Chat catalog entries provide no catalog reference; without
+another existing resolver match the result is Unknown. Work/Codex catalogs,
+`*-wm` records, and API context limits are not used as Chat catalog references.
 
 Personal overrides, trusted runtime metadata, and documented references take
 priority over the catalog; GPT-5.6's existing 272K documented reference is unchanged.

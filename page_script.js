@@ -38,7 +38,7 @@
   let inFlightConversationId = null;
   let sessionAuth = null;
   let sessionAuthPromise = null;
-  let catalogMaxTokens = null;
+  let catalogReferences = new Map();
   let lastTokenUpdate = null;
 
   function estimateTokens(text) {
@@ -68,14 +68,18 @@
     if (Object.prototype.hasOwnProperty.call(DOCUMENTED_CHATGPT_REFERENCES, slug)) {
       return { limit: DOCUMENTED_CHATGPT_REFERENCES[slug], source: 'documented ChatGPT reference', confidence: 'documented' };
     }
-    if (slug === 'gpt-6-thinking' && catalogMaxTokens != null) {
-      return { limit: catalogMaxTokens, source: 'ChatGPT model catalog · max_tokens', confidence: 'catalog-reference' };
+    const catalogLimit = catalogReferences.get(modelSlug);
+    if (catalogLimit != null) {
+      return { limit: catalogLimit, source: 'ChatGPT model catalog · max_tokens', confidence: 'catalog-reference' };
     }
     if (Object.prototype.hasOwnProperty.call(MODEL_CONTEXT_LIMITS, slug)) {
       return { limit: MODEL_CONTEXT_LIMITS[slug], source: 'known ChatGPT inferred', confidence: 'inferred' };
     }
     for (const [key, limit] of Object.entries(MODEL_CONTEXT_LIMITS)) {
-      if (key !== 'default' && slug.includes(key)) return { limit, source: 'conservative pattern', confidence: 'low' };
+      const matches = slug.startsWith('gpt-')
+        ? slug.startsWith(key + '-') && !/^\d/.test(slug.slice(key.length + 1)) && !slug.endsWith('-wm')
+        : slug.includes(key);
+      if (key !== 'default' && matches) return { limit, source: 'conservative pattern', confidence: 'low' };
     }
     return { limit: null, source: 'unknown', confidence: 'unknown' };
   }
@@ -132,19 +136,42 @@
     window.postMessage({ type: 'CHATGPT_TOKEN_USAGE_UPDATE', data }, '*');
   }
 
+  function isCatalogSlug(slug) {
+    return typeof slug === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(slug);
+  }
+
   function processModelCatalog(json) {
     if (!Array.isArray(json?.models)) return;
-    const matches = json.models.filter(model => model?.slug === 'gpt-6-thinking');
-    if (!matches.length && json.models.some(model => typeof model?.slug === 'string' && model.slug.endsWith('-wm'))) return;
-    const value = matches.length === 1 ? matches[0].max_tokens : null;
-    const limit = Number.isSafeInteger(value) && value > 0 ? value : null;
-    if (limit === catalogMaxTokens) return;
-    catalogMaxTokens = limit;
+    const slugs = json.models.map(model => model?.slug).filter(isCatalogSlug);
+    const isWorkSlug = slug => slug.toLowerCase().endsWith('-wm');
+    const defaultSlug = json.default_model_slug;
+    if (Object.hasOwn(json, 'default_model_slug')) {
+      if (!isCatalogSlug(defaultSlug) || isWorkSlug(defaultSlug) ||
+          (json.models.length && !slugs.some(slug => !isWorkSlug(slug)))) return;
+    } else {
+      // Legacy models-only Chat catalogs have a Chat slug and no Work markers.
+      if (!slugs.length || slugs.some(isWorkSlug)) return;
+    }
+    const references = new Map();
+    const seen = new Set();
+    for (const model of json.models) {
+      const slug = model?.slug;
+      if (!isCatalogSlug(slug) || isWorkSlug(slug)) continue;
+      if (seen.has(slug)) {
+        references.delete(slug);
+      } else if (Number.isSafeInteger(model.max_tokens) && model.max_tokens > 0) {
+        references.set(slug, model.max_tokens);
+      }
+      seen.add(slug);
+    }
+    catalogReferences = references;
     // Reuse counts, never retain message text or refresh a conversation for catalog updates.
-    if (!lastTokenUpdate || lastTokenUpdate.data.modelSlug !== 'gpt-6-thinking' ||
+    if (!lastTokenUpdate ||
         lastTokenUpdate.conversationId !== extractConversationId() ||
         lastTokenUpdate.pathname !== window.location?.pathname) return;
     const resolved = resolveContextLimit(lastTokenUpdate.data.modelSlug);
+    if (resolved.limit === lastTokenUpdate.data.limit && resolved.source === lastTokenUpdate.data.limitSource &&
+        resolved.confidence === lastTokenUpdate.data.limitConfidence) return;
     const data = {
       ...lastTokenUpdate.data,
       ...contextMetrics(lastTokenUpdate.data.totalTokens, resolved.limit),

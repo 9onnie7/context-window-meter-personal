@@ -56,7 +56,7 @@ function catalogHarness() {
   };
 }
 
-test('accepts only the exact Chat GPT-6 catalog reference with validated max_tokens', async () => {
+test('accepts exact Chat catalog references with validated max_tokens', async () => {
   const h = catalogHarness();
   const resolve = h.window.__meterTestApi.resolveContextLimit;
   assert.equal(resolve('gpt-6-thinking').limit, null);
@@ -89,6 +89,36 @@ test('accepts only the exact Chat GPT-6 catalog reference with validated max_tok
   assert.equal(h.updates.length, 0);
 });
 
+test('mixed Chat catalogs support future slugs and replace only with a recognizable Chat snapshot', async () => {
+  const h = catalogHarness();
+  const resolve = h.window.__meterTestApi.resolveContextLimit;
+  const gpt6 = { slug: 'gpt-6-thinking', max_tokens: 262144 };
+  const gpt62 = { slug: 'gpt-6-2-thinking', max_tokens: 262144 };
+  const future = { slug: 'gpt-50-thinking', max_tokens: 345678 };
+  const work = { slug: 'gpt-6-2-sol-wm', max_tokens: 1050000 };
+  const chat = { default_model_slug: 'gpt-6-2', models: [gpt6, gpt62, future, work] };
+  await h.respond('/backend-api/models', chat);
+  for (const model of [gpt6, gpt62, future]) assert.equal(resolve(model.slug).limit, model.max_tokens);
+  for (const slug of [work.slug, 'gpt-6-2-instant', 'GPT-6-2-THINKING', 'gpt-50-unknown', 'gpt-5-7-thinking']) {
+    assert.equal(resolve(slug).limit, null);
+  }
+  for (const payload of [
+    { default_model_slug: work.slug, models: [work, { ...gpt62, max_tokens: 1 }] },
+    { models: [work, gpt62] },
+    { models: [] },
+    { models: null }
+  ]) {
+    await h.respond('/backend-api/models', payload);
+    assert.equal(resolve(gpt62.slug).limit, gpt62.max_tokens);
+  }
+  await h.respond('/backend-api/models', {
+    ...chat, models: [gpt62, { ...gpt62, max_tokens: null }, future, { slug: ' ', max_tokens: 1 }]
+  });
+  assert.equal(resolve(gpt6.slug).limit, null, 'removed model is evicted');
+  assert.equal(resolve(gpt62.slug).limit, null, 'duplicate including an invalid row is ambiguous');
+  assert.equal(resolve(future.slug).limit, future.max_tokens);
+});
+
 test('catalog interception is same-origin GET JSON only and makes no additional requests', async () => {
   const h = catalogHarness();
   const catalog = { models: [{ slug: 'gpt-6-thinking', max_tokens: 262144 }] };
@@ -113,9 +143,10 @@ test('catalog interception is same-origin GET JSON only and makes no additional 
 test('both catalog/mapping response orders reuse counts and refresh immediately without another fetch', async () => {
   for (const catalogFirst of [true, false]) {
     const h = catalogHarness();
-    const catalog = { models: [{ slug: 'gpt-6-thinking', max_tokens: 262144 }] };
+    const model = { slug: 'gpt-6-2-thinking', max_tokens: 262144 };
+    const catalog = { models: [model] };
     if (catalogFirst) await h.respond('/backend-api/models', catalog);
-    await h.mapping();
+    await h.mapping(model.slug);
     const before = h.updates.at(-1);
     if (!catalogFirst) {
       assert.equal(before.limit, null);
@@ -123,7 +154,7 @@ test('both catalog/mapping response orders reuse counts and refresh immediately 
       await h.respond('/backend-api/models', catalog);
     }
     const after = h.updates.at(-1);
-    assert.equal(after.modelSlug, 'gpt-6-thinking');
+    assert.equal(after.modelSlug, model.slug);
     assert.equal(after.limit, 262144);
     assert.equal(after.limitConfidence, 'catalog-reference');
     assert.ok(after.percentage > 0);
@@ -134,6 +165,18 @@ test('both catalog/mapping response orders reuse counts and refresh immediately 
     assert.equal(h.updates.length, catalogFirst ? 1 : 2);
     await h.respond('/backend-api/models', catalog);
     assert.equal(h.updates.length, catalogFirst ? 1 : 2, 'unchanged catalog does not duplicate updates');
+    const count = h.updates.length;
+    const other = { slug: 'future-chat-model', max_tokens: 400000 };
+    await h.respond('/backend-api/models', { models: [model, other] });
+    assert.equal(h.updates.length, count, 'another model changing does not update the current UI');
+    await h.respond('/backend-api/models', { models: [{ ...model, max_tokens: 300000 }, other] });
+    assert.equal(h.updates.length, count + 1);
+    assert.equal(h.updates.at(-1).limit, 300000);
+    await h.respond('/backend-api/models', { models: [other] });
+    assert.equal(h.updates.length, count + 2);
+    assert.equal(h.updates.at(-1).limit, null);
+    assert.deepEqual(h.updates.at(-1).breakdown, before.breakdown);
+    assert.equal(h.requests.length, 6, 'catalog updates never trigger a detail fetch');
   }
 });
 
@@ -156,14 +199,23 @@ test('late catalogs do not replay stale routes or reuse a previous model referen
   assert.equal(h.updates.length, count);
 });
 
-test('catalog body parsing is non-blocking and malformed JSON remains unknown', async () => {
+test('catalog body parsing is non-blocking and malformed JSON preserves valid references', async () => {
   let release;
   const body = new ReadableStream({ start(controller) { release = () => {
     controller.enqueue(new TextEncoder().encode('{malformed'));
     controller.close();
   }; } });
   const response = new Response(body, { headers: { 'content-type': 'application/json' } });
-  const window = { location: { origin: 'https://chatgpt.com', pathname: '/' }, fetch: async () => response, postMessage() {} };
+  const catalog = Response.json({ models: [{ slug: 'gpt-6-thinking', max_tokens: 262144 }] });
+  const window = {
+    location: { origin: 'https://chatgpt.com', pathname: '/' },
+    fetch: async url => {
+      if (url.endsWith('?valid')) return catalog;
+      if (url.endsWith('?invalid')) return new Response('{malformed', { headers: response.headers });
+      return response;
+    },
+    postMessage() {}
+  };
   runScript('page_script.js', { window, URL, console: { log() {}, error() {} } }, source =>
     source.replace('})();', ';window.__meterTestApi = { resolveContextLimit };})();'));
   assert.equal(await window.fetch('/backend-api/models'), response, 'return before the body is available');
@@ -171,6 +223,12 @@ test('catalog body parsing is non-blocking and malformed JSON remains unknown', 
   assert.equal(await response.text(), '{malformed');
   await waitForStreams();
   assert.equal(window.__meterTestApi.resolveContextLimit('gpt-6-thinking').limit, null);
+  await window.fetch('/backend-api/models?valid');
+  await waitForStreams();
+  assert.equal(window.__meterTestApi.resolveContextLimit('gpt-6-thinking').limit, 262144);
+  await window.fetch('/backend-api/models?invalid');
+  await waitForStreams();
+  assert.equal(window.__meterTestApi.resolveContextLimit('gpt-6-thinking').limit, 262144);
 });
 
 test('positions the token widget in the bottom-right corner', () => {

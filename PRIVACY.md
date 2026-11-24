@@ -23,8 +23,8 @@ The extension saves only the draggable badge's viewport coordinates in the
 current tab's `sessionStorage`; the position is not synced or written to disk.
 
 The extension may also read ChatGPT's existing same-origin model catalog GET
-responses for reference metadata. It retains only the supported model slug and
-validated `max_tokens` reference value, plus the latest aggregate token statistics
+responses for reference metadata. It retains only valid ordinary Chat model slugs
+and their validated `max_tokens` reference values, plus the latest aggregate token statistics
 for display updates, in page memory. It does not initiate model catalog requests,
 persist or log the raw catalog, or send this metadata to another service.
 
