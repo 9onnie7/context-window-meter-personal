@@ -33,6 +33,10 @@ record markers, plus the latest aggregate token statistics
 for display updates, in page memory. It does not initiate model catalog requests,
 persist or log the raw catalog, or send this metadata to another service.
 
+Unified GPT-6.2 Sol Chat uses a current Thinking catalog value as a shared
+conversation reference across reasoning levels. This does not describe live
+runtime capacity. Work Sol and other models retain independent references.
+
 ## Data collection
 
 The extension does **not**:

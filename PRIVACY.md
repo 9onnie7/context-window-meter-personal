@@ -29,6 +29,10 @@ record markers, plus the latest aggregate token statistics
 for display updates, in page memory. It does not initiate model catalog requests,
 persist or log the raw catalog, or send this metadata to another service.
 
+When the model picker exposes explicit model or effort metadata, the extension
+uses it locally to refresh the displayed reference without another request.
+Request diagnostics omit conversation pathnames and identifiers.
+
 ## Data collection
 
 The extension does **not**:

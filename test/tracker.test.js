@@ -20,9 +20,13 @@ function catalogHarness() {
   const requests = [];
   const id = '11111111-1111-4111-8111-111111111111';
   let body = {};
+  let selection;
+  let onMessage;
   let options = { headers: { 'content-type': 'application/json' } };
   const window = {
     location: { origin: 'https://chatgpt.com', pathname: `/c/${id}` },
+    document: { querySelector: () => selection && { getAttribute: name => selection[name] } },
+    addEventListener(type, listener) { if (type === 'message') onMessage = listener; },
     fetch: async (...args) => {
       requests.push(args);
       return new Response(JSON.stringify(body), options);
@@ -34,6 +38,10 @@ function catalogHarness() {
     source.replace('})();', ';window.__meterTestApi = { resolveContextLimit };})();'));
   return {
     window, updates, requests, id,
+    select(slug, effort) {
+      selection = { 'data-model-slug': slug, 'data-reasoning-effort': effort };
+      onMessage({ source: window, data: { type: 'CHATGPT_TOKEN_METER_SELECTION_CHANGED' } });
+    },
     async respond(url, json, responseOptions = options, init) {
       body = json;
       options = responseOptions;
@@ -41,14 +49,14 @@ function catalogHarness() {
       assert.deepEqual(await response.json(), json, 'page retains the original response body');
       await waitForStreams();
     },
-    async mapping(slug = 'gpt-6-thinking', conversationId = id) {
+    async mapping(slug = 'gpt-6-thinking', conversationId = id, executed = slug, text = 'Synthetic mapping content, not a real conversation.') {
       await this.respond(`/backend-api/conversation/${conversationId}`, {
         current_node: 'synthetic', default_model_slug: slug,
         mapping: {
           synthetic: { parent: null, message: {
             author: { role: 'assistant' },
-            content: { parts: ['Synthetic mapping content, not a real conversation.'] },
-            metadata: { model_slug: slug }
+            content: { parts: [text] },
+            metadata: { model_slug: executed }
           } }
         }
       });
@@ -135,7 +143,8 @@ test('unified snapshots deduplicate, reject conflicts in either order, and suppo
     for (const model of [instant, ...workModels]) assert.equal(resolve(model.slug).limit, model.max_tokens);
     assert.equal(resolve('gpt-6-2-sol-wm').limit, null, 'no dot-to-hyphen alias');
     await h.mapping(instant.slug);
-    assert.equal(h.updates.at(-1).limit, 52815);
+    assert.equal(h.updates.at(-1).limit, 262144);
+    assert.equal(resolve(instant.slug).limit, 52815, 'the unified policy does not mutate catalog data');
     await h.mapping('gpt-6-2-thinking-wm');
     assert.equal(h.updates.at(-1).limit, 262144);
     await send({ ...work, models: [{ ...astra, max_tokens: 200000 }] });
@@ -145,6 +154,42 @@ test('unified snapshots deduplicate, reject conflicts in either order, and suppo
     await send({ ...work, models: [] });
     assert.equal(resolve(astra.slug).limit, 262144, 'clearing Work leaves the matching Chat record');
   }
+});
+
+test('unified Sol keeps a live Thinking denominator across effort changes without fetching', async () => {
+  const h = catalogHarness();
+  const instant = { slug: 'gpt-6-2', max_tokens: 52815 };
+  const thinking = { slug: 'gpt-6-2-thinking', max_tokens: 262144 };
+  const astra = { slug: 'gpt-6.3-astra-wm', max_tokens: 300000 };
+  const send = models => h.respond('/backend-api/models', { default_model_slug: instant.slug, models });
+  await h.mapping(instant.slug, h.id, astra.slug, 'a'.repeat(42000));
+  assert.equal(h.updates.at(-1).limit, null, 'do not use the historical observation or Instant denominator');
+  await send([instant, thinking, astra]);
+  const initial = h.updates.at(-1);
+  assert.equal(initial.modelSlug, instant.slug);
+  assert.equal(initial.executedModel, astra.slug);
+  assert.equal(initial.totalTokens, 2102);
+  assert.equal(initial.percentage, 0.8);
+  assert.equal(initial.remainingTokens, 260042);
+  assert.equal(Math.round(initial.leftPercent), 99);
+  assert.equal(initial.limitSource, 'GPT-6.2 Thinking · catalog reference');
+  for (const effort of ['instant', 'medium', 'high', 'instant']) {
+    h.select(effort === 'instant' ? instant.slug : thinking.slug, effort);
+    const next = h.updates.at(-1);
+    assert.equal(next.selectedReasoningEffort, effort);
+    assert.equal(next.limit, 262144);
+    assert.deepEqual(next.breakdown, initial.breakdown);
+  }
+  h.select(astra.slug, 'high');
+  assert.equal(h.updates.at(-1).limit, astra.max_tokens);
+  assert.equal(h.requests.length, 2, 'model switching performs no network requests');
+  h.select(instant.slug, 'instant');
+  await send([instant, { ...thinking, max_tokens: 280000 }, astra]);
+  assert.equal(h.updates.at(-1).limit, 280000);
+  await send([instant, thinking, { slug: 'gpt-6-2-thinking-wm', max_tokens: 270000 }]);
+  assert.equal(h.updates.at(-1).limit, null, 'inconsistent Thinking entries are not usable');
+  await send([instant]);
+  assert.equal(h.updates.at(-1).limit, null);
 });
 
 test('historical reference is exact and never masks current invalid or conflicting rows', async () => {
@@ -238,6 +283,39 @@ test('late catalogs do not replay stale routes or reuse a previous model referen
   const count = h.updates.length;
   await h.respond('/backend-api/models', { models: [{ slug: 'gpt-6-thinking', max_tokens: 262144 }] });
   assert.equal(h.updates.length, count);
+});
+
+test('late responses cannot restore an older catalog or a departed mapping', async () => {
+  const updates = [];
+  const oldId = '11111111-1111-4111-8111-111111111111';
+  const newId = '22222222-2222-4222-8222-222222222222';
+  const pending = new Map();
+  const window = {
+    location: { pathname: `/c/${oldId}`, origin: 'https://chatgpt.com' },
+    fetch: url => new Promise(resolve => pending.set(url, json => resolve(Response.json(json)))),
+    postMessage: message => updates.push(message.data)
+  };
+  runScript('page_script.js', { window, URL, console: { log() {}, error() {}, info() {} } });
+  const models = value => ({ models: [{ slug: 'gpt-6-2-thinking', max_tokens: value }] });
+  const detail = { current_node: 'm', default_model_slug: 'gpt-6-2',
+    mapping: { m: { message: { author: { role: 'user' }, content: { parts: ['test'] } } } } };
+  const oldCatalog = window.fetch('/backend-api/models?old');
+  const oldDetail = window.fetch(`/backend-api/conversation/${oldId}`);
+  window.location.pathname = `/c/${newId}`;
+  const newCatalog = window.fetch('/backend-api/models?new');
+  const newDetail = window.fetch(`/backend-api/conversation/${newId}`);
+  pending.get('/backend-api/models?new')(models(262144));
+  pending.get(`/backend-api/conversation/${newId}`)(detail);
+  await Promise.all([newCatalog, newDetail]);
+  await waitForStreams();
+  assert.equal(updates.at(-1).limit, 262144);
+  const count = updates.length;
+  pending.get('/backend-api/models?old')(models(52815));
+  pending.get(`/backend-api/conversation/${oldId}`)(detail);
+  await Promise.all([oldCatalog, oldDetail]);
+  await waitForStreams();
+  assert.equal(updates.length, count);
+  assert.equal(updates.at(-1).limit, 262144);
 });
 
 test('catalog body parsing is non-blocking and malformed JSON preserves valid references', async () => {
@@ -554,7 +632,7 @@ test('refreshes the active conversation once after a reply stream finishes', asy
   });
   const requestedUrls = [];
   const window = {
-    location: { pathname: '/' },
+    location: { pathname: '/', origin: 'https://chatgpt.com' },
     fetch: async url => {
       requestedUrls.push(url);
       const body = url === '/api/auth/session'
@@ -569,7 +647,7 @@ test('refreshes the active conversation once after a reply stream finishes', asy
     }
   };
   window.window = window;
-  runScript('page_script.js', { window, Response, setTimeout, clearTimeout, console: { log() {}, error() {} } });
+  runScript('page_script.js', { window, URL, Response, setTimeout, clearTimeout, console: { log() {}, error() {} } });
 
   const submission = window.fetch('/backend-api/f/conversation');
   window.location.pathname = '/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -660,7 +738,7 @@ test('uses in-memory session auth for detail requests without logging secrets', 
   assert.equal(detailRequest.options.headers.Authorization, 'Bearer secret-token');
   assert.equal(detailRequest.options.headers['ChatGPT-Account-ID'], 'secret-account');
   assert.ok(updates.at(-1), 'authenticated mapping should reach the existing parser');
-  assert.doesNotMatch(diagnostics.join('\n'), /secret-token|secret-account/);
+  assert.doesNotMatch(diagnostics.join('\n'), /secret-token|secret-account|aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/);
 });
 
 test('stays partial when session has no access token and never invents an account id', async () => {
@@ -977,6 +1055,12 @@ test('catalog panel labels reference semantics and retains overflow and Unknown 
   assert.match(panel.innerHTML, /Runtime context unavailable/);
   assert.match(panel.innerHTML, /not verified per-session runtime context telemetry/);
   assert.doesNotMatch(panel.innerHTML, /confirmed-runtime|exact-context-window|official-plus-limit/);
+  api.updateWidgetUI({ ...base, totalTokens: 2102, percentage: 0.8,
+    leftPercent: 99.2, remainingTokens: 260042, limitSource: 'GPT-6.2 Thinking · catalog reference' });
+  assert.equal(elements['gpt-token-count-text'].innerText, 'Ref. 99% left');
+  assert.match(panel.innerHTML, /~0\.8%/);
+  assert.match(panel.innerHTML, /260,042 tokens to reference/);
+  assert.match(panel.innerHTML, /GPT-6\.2 Thinking · catalog reference/);
   for (const totalTokens of [262144, 262145]) {
     api.updateWidgetUI({ ...base, totalTokens, referenceExceeded: true, percentage: null, leftPercent: null, remainingTokens: null });
     assert.equal(elements['gpt-token-count-text'].innerText, 'Mapping ≥ ref');

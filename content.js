@@ -527,7 +527,7 @@
 
       ${headline}
       ${sub}
-      ${isCatalogReference ? `<div class="gpt-token-headline-sub" title="${escapeHtml(CATALOG_REFERENCE_TOOLTIP)}">${isHistorical ? 'Previously observed catalog · max_tokens' : 'ChatGPT model catalog · max_tokens'}</div>` : ''}
+      ${isCatalogReference ? `<div class="gpt-token-headline-sub" title="${escapeHtml(CATALOG_REFERENCE_TOOLTIP)}">${isHistorical ? 'Previously observed catalog · max_tokens' : currentData.limitSource === 'GPT-6.2 Thinking · catalog reference' ? currentData.limitSource : 'ChatGPT model catalog · max_tokens'}</div>` : ''}
       ${guardHtml}
       ${barHtml}
 
@@ -605,9 +605,15 @@
       if (onlyTrackerMutations) return;
 
       if (fallbackTimer) clearTimeout(fallbackTimer);
-      fallbackTimer = setTimeout(scanDOMFallback, 500);
+      fallbackTimer = setTimeout(() => {
+        window.postMessage?.({ type: 'CHATGPT_TOKEN_METER_SELECTION_CHANGED' }, '*');
+        scanDOMFallback();
+      }, 500);
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, {
+      childList: true, subtree: true, attributes: true,
+      attributeFilter: ['data-model-slug', 'data-reasoning-effort', 'aria-checked']
+    });
   }
 
   if (document.readyState === 'loading') {

@@ -39,6 +39,8 @@
   let sessionAuth = null;
   let sessionAuthPromise = null;
   const catalogSnapshots = new Map();
+  const unifiedSolSlugs = new Set(['gpt-6-2', 'gpt-6-2-instant', 'gpt-6-2-thinking']);
+  let requestSequence = 0;
   let lastTokenUpdate = null;
 
   function estimateTokens(text) {
@@ -68,15 +70,8 @@
     if (Object.prototype.hasOwnProperty.call(DOCUMENTED_CHATGPT_REFERENCES, slug)) {
       return { limit: DOCUMENTED_CHATGPT_REFERENCES[slug], source: 'documented ChatGPT reference', confidence: 'documented' };
     }
-    let catalogLimit;
-    for (const snapshot of catalogSnapshots.values()) {
-      if (!snapshot.has(modelSlug)) continue;
-      const limit = snapshot.get(modelSlug);
-      if (limit === null || (catalogLimit !== undefined && catalogLimit !== limit)) {
-        return { limit: null, source: 'unknown', confidence: 'unknown' };
-      }
-      catalogLimit = limit;
-    }
+    const catalogLimit = currentCatalogLimit(modelSlug);
+    if (catalogLimit === null) return { limit: null, source: 'unknown', confidence: 'unknown' };
     if (catalogLimit !== undefined) {
       return { limit: catalogLimit, source: 'ChatGPT model catalog · max_tokens', confidence: 'catalog-reference' };
     }
@@ -94,6 +89,46 @@
       if (key !== 'default' && matches) return { limit, source: 'conservative pattern', confidence: 'low' };
     }
     return { limit: null, source: 'unknown', confidence: 'unknown' };
+  }
+
+  function currentCatalogLimit(modelSlug) {
+    let catalogLimit;
+    for (const { references: snapshot } of catalogSnapshots.values()) {
+      if (!snapshot.has(modelSlug)) continue;
+      const limit = snapshot.get(modelSlug);
+      if (limit === null || (catalogLimit !== undefined && catalogLimit !== limit)) {
+        return null;
+      }
+      catalogLimit = limit;
+    }
+    return catalogLimit;
+  }
+
+  function resolveConversationReference(modelSlug) {
+    if (!unifiedSolSlugs.has(modelSlug)) return { ...resolveContextLimit(modelSlug), referenceModel: modelSlug };
+    const thinking = 'gpt-6-2-thinking';
+    const thinkingWork = 'gpt-6-2-thinking-wm';
+    const chatLimit = currentCatalogLimit(thinking);
+    const workLimit = currentCatalogLimit(thinkingWork);
+    if (chatLimit === null || workLimit === null ||
+        (chatLimit !== undefined && workLimit !== undefined && chatLimit !== workLimit) ||
+        (chatLimit === undefined && workLimit === undefined)) {
+      return { limit: null, source: 'unknown', confidence: 'unknown', referenceModel: null };
+    }
+    return {
+      limit: chatLimit ?? workLimit, source: 'GPT-6.2 Thinking · catalog reference',
+      confidence: 'catalog-reference', referenceModel: chatLimit !== undefined ? thinking : thinkingWork
+    };
+  }
+
+  function selectedModelFromUi() {
+    // Read explicit picker metadata, never infer a model from a label or effort.
+    const picker = window.document?.querySelector?.('[data-testid="model-switcher-dropdown-button"][data-model-slug]') ||
+      window.document?.querySelector?.('[data-testid^="model-switcher-"][aria-checked="true"][data-model-slug]');
+    const slug = picker?.getAttribute('data-model-slug');
+    if (!isCatalogSlug(slug)) return null;
+    const effort = picker.getAttribute('data-reasoning-effort');
+    return { slug, effort: /^(instant|medium|high|extra[-_ ]high)$/i.test(effort || '') ? effort : null };
   }
 
   // Mapping-size estimate vs a reference window. When the mapping meets or
@@ -115,7 +150,26 @@
     };
   }
 
-  function dispatchTokenUpdate(textByRole, modelSlug, conversationId = extractConversationId()) {
+  function conversationReferenceData(data, defaultSlug) {
+    const selection = selectedModelFromUi();
+    const selectedModel = selection?.slug ?? defaultSlug;
+    const modelSlug = selectedModel ?? data.executedModel;
+    const resolved = resolveConversationReference(modelSlug);
+    return {
+      ...data, ...contextMetrics(data.totalTokens, resolved.limit), modelSlug,
+      selectedModel, selectedReasoningEffort: selection?.effort ?? null,
+      modelSource: modelSlug ? 'backend' : 'unknown',
+      referenceModel: resolved.referenceModel,
+      limitSource: resolved.source, limitConfidence: resolved.confidence
+    };
+  }
+
+  function dispatchTokenUpdate(textByRole, defaultSlug, executedModel, conversationId, sequence) {
+    const pathname = window.location?.pathname;
+    const activeId = extractConversationId(pathname);
+    if ((activeId && activeId !== conversationId) ||
+        (lastTokenUpdate?.pathname === pathname && lastTokenUpdate?.conversationId === conversationId &&
+          sequence < lastTokenUpdate.sequence)) return;
     let totalTokens = 0;
     const breakdown = {};
 
@@ -127,24 +181,15 @@
 
     if (totalTokens === 0) return;
 
-    const resolvedLimit = resolveContextLimit(modelSlug);
-    const metrics = contextMetrics(totalTokens, resolvedLimit.limit);
-
-    console.log(`[ChatGPT Token Tracker] Estimated tokens: ${metrics.totalTokens}; model: ${modelSlug || 'unknown'}; limit source: ${resolvedLimit.source}`);
-
-    const data = {
-      ...metrics,
-      modelSlug,
+    const data = conversationReferenceData({
+      totalTokens, executedModel,
       modelDisplayName: null,
-      modelSource: modelSlug ? 'backend' : 'unknown',
-      limitSource: resolvedLimit.source,
-      limitConfidence: resolvedLimit.confidence,
       dataSource: 'backend',
       breakdown,
       charCount: Object.values(textByRole).reduce((a, b) => a + b.length, 0),
       updatedAt: new Date().toISOString()
-    };
-    lastTokenUpdate = { data, conversationId, pathname: window.location?.pathname };
+    }, defaultSlug);
+    lastTokenUpdate = { data, defaultSlug, conversationId, pathname, sequence };
     window.postMessage({ type: 'CHATGPT_TOKEN_USAGE_UPDATE', data }, '*');
   }
 
@@ -152,7 +197,7 @@
     return typeof slug === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(slug);
   }
 
-  function processModelCatalog(json) {
+  function processModelCatalog(json, sequence) {
     if (!Array.isArray(json?.models)) return;
     const defaultSlug = json.default_model_slug;
     const models = json.models.filter(model => isCatalogSlug(model?.slug));
@@ -165,33 +210,33 @@
       models.some(model => model.slug === defaultSlug && model.is_work_mode_model === true)
       : models.length > 0 && models.every(isWork);
     if (!defaultSlug && !models.length) return; // No source to replace.
+    const source = work ? 'work' : 'chat';
+    if (sequence < (catalogSnapshots.get(source)?.sequence ?? 0)) return;
     const references = new Map();
     for (const { slug, max_tokens: value } of models) {
       const limit = Number.isSafeInteger(value) && value > 0 ? value : null;
       references.set(slug, references.has(slug) && references.get(slug) !== limit ? null : limit);
     }
-    catalogSnapshots.set(work ? 'work' : 'chat', references);
-    // Reuse counts, never retain message text or refresh a conversation for catalog updates.
+    catalogSnapshots.set(source, { references, sequence });
+    refreshConversationReference();
+  }
+
+  function refreshConversationReference() {
     if (!lastTokenUpdate ||
         lastTokenUpdate.conversationId !== extractConversationId() ||
         lastTokenUpdate.pathname !== window.location?.pathname) return;
-    const resolved = resolveContextLimit(lastTokenUpdate.data.modelSlug);
-    if (resolved.limit === lastTokenUpdate.data.limit && resolved.source === lastTokenUpdate.data.limitSource &&
-        resolved.confidence === lastTokenUpdate.data.limitConfidence) return;
-    const data = {
-      ...lastTokenUpdate.data,
-      ...contextMetrics(lastTokenUpdate.data.totalTokens, resolved.limit),
-      limitSource: resolved.source,
-      limitConfidence: resolved.confidence
-    };
+    const previous = lastTokenUpdate.data;
+    const data = conversationReferenceData(previous, lastTokenUpdate.defaultSlug);
+    if (['modelSlug', 'selectedModel', 'selectedReasoningEffort', 'referenceModel', 'limit', 'limitSource', 'limitConfidence']
+      .every(key => data[key] === previous[key])) return;
     lastTokenUpdate.data = data;
     window.postMessage({ type: 'CHATGPT_TOKEN_USAGE_UPDATE', data }, '*');
   }
 
-  async function processModelCatalogResponse(response) {
+  async function processModelCatalogResponse(response, sequence) {
     if (!response.ok || !(response.headers?.get('content-type') || '').includes('json')) return;
     try {
-      processModelCatalog(await response.json());
+      processModelCatalog(await response.json(), sequence);
     } catch (error) {
       // Malformed catalogs leave the existing reference unchanged; never log payloads.
     }
@@ -254,13 +299,6 @@
     return 'assistant';
   }
 
-  function getMessageModelSlug(message) {
-    return message.metadata?.model_slug ||
-      message.metadata?.resolved_model_slug ||
-      message.metadata?.default_model_slug ||
-      null;
-  }
-
   function toolSchemaFingerprint(message) {
     const content = message?.content || {};
     const parts = Array.isArray(content.parts) ? content.parts : [];
@@ -285,12 +323,13 @@
     if (fingerprints.length) console.info?.('[ChatGPT Token Tracker] Tool schema fingerprints', { count: fingerprints.length, fingerprints });
   }
 
-  function processJsonMapping(jsonObj, conversationId = extractConversationId()) {
+  function processJsonMapping(jsonObj, conversationId, sequence) {
     if (!jsonObj || typeof jsonObj !== 'object') return;
     const mapping = jsonObj.mapping;
     if (!mapping || typeof mapping !== 'object') return;
 
-    let modelSlug = jsonObj.default_model_slug || null;
+    const defaultSlug = isCatalogSlug(jsonObj.default_model_slug) ? jsonObj.default_model_slug : null;
+    let executedModel = null;
     const textByRole = {
       user: '',
       assistant: '',
@@ -321,13 +360,15 @@
       if (!msg) continue;
 
       const targetRole = getMessageRole(msg);
-      const messageModelSlug = getMessageModelSlug(msg);
-      if (messageModelSlug) modelSlug = messageModelSlug;
+      if (msg.author?.role === 'assistant' && targetRole === 'assistant') {
+        const executedSlug = msg.metadata?.resolved_model_slug || msg.metadata?.model_slug;
+        if (isCatalogSlug(executedSlug)) executedModel = executedSlug;
+      }
 
       textByRole[targetRole] += extractContentText(msg.content);
     }
 
-    dispatchTokenUpdate(textByRole, modelSlug, conversationId);
+    dispatchTokenUpdate(textByRole, defaultSlug, executedModel, conversationId, sequence);
   }
 
   function isConversationDetail(url) {
@@ -439,7 +480,7 @@
     return 'other';
   }
 
-  async function processConversationResponse(response, requestUrl, method = 'GET', kind = 'detail', auth = { authMode: 'none', hasAccountIdHeader: false }) {
+  async function processConversationResponse(response, requestUrl, method, kind, auth, sequence, pathname) {
     const contentType = response.headers?.get('content-type') || '';
     let json = null;
     let parseError = false;
@@ -453,9 +494,7 @@
     }
 
     const hasMapping = Boolean(json?.mapping && typeof json.mapping === 'object');
-    const modelSlug = json?.default_model_slug || null;
     console.info?.('[ChatGPT Token Tracker] Conversation request result', {
-      pathname: safePathname(requestUrl),
       method,
       requestKind: kind,
       authMode: auth.authMode,
@@ -464,16 +503,19 @@
       contentType,
       hasMapping,
       hasCurrentNode: Boolean(json?.current_node),
-      modelSlug,
       parseError
     });
 
-    if (kind === 'detail' && hasMapping) processJsonMapping(json, safePathname(requestUrl).split('/')[3] || null);
+    if (kind === 'detail' && hasMapping && pathname === window.location?.pathname) {
+      processJsonMapping(json, safePathname(requestUrl).split('/')[3] || null, sequence);
+    }
     return { status: response.status, hasMapping };
   }
 
   async function requestConversationDetail(conversationId) {
     if (!conversationId || inFlightConversationId === conversationId) return;
+    const sequence = ++requestSequence;
+    const pathname = window.location?.pathname;
     const requestUrl = `/backend-api/conversation/${encodeURIComponent(conversationId)}`;
     inFlightConversationId = conversationId;
 
@@ -482,13 +524,12 @@
       for (let attempt = 0; auth?.accessToken && attempt < 2; attempt++) {
         const options = detailRequestOptions(auth);
         const response = await originalFetch.call(window, requestUrl, options);
-        const result = await processConversationResponse(response, requestUrl, 'GET', 'detail', requestAuthInfo([requestUrl, options]));
+        const result = await processConversationResponse(response, requestUrl, 'GET', 'detail', requestAuthInfo([requestUrl, options]), sequence, pathname);
         if ((result.status !== 401 && result.status !== 403) || attempt === 1) break;
         auth = await getSessionAuth(true);
       }
     } catch (error) {
       console.info?.('[ChatGPT Token Tracker] Conversation request result', {
-        pathname: requestUrl,
         method: 'GET',
         requestKind: 'detail',
         status: 'network-error',
@@ -531,6 +572,8 @@
   // Intercept fetch
   const originalFetch = window.fetch;
   window.fetch = async function (...args) {
+    const sequence = ++requestSequence;
+    const pathname = window.location?.pathname;
     const response = await originalFetch.apply(this, args);
 
     try {
@@ -538,16 +581,22 @@
       const method = String(args[1]?.method || args[0]?.method || 'GET').toUpperCase();
       const kind = requestKind(targetUrl, method);
       if (isModelCatalog(targetUrl, method)) {
-        processModelCatalogResponse(response.clone());
+        processModelCatalogResponse(response.clone(), sequence);
       } else if (kind === 'detail' || kind === 'init') {
-        processConversationResponse(response.clone(), targetUrl, method, kind, requestAuthInfo(args));
+        processConversationResponse(response.clone(), targetUrl, method, kind, requestAuthInfo(args), sequence, pathname);
       } else if (kind === 'stream') refreshConversationAfterStream(response);
-    } catch (err) {
-      console.error('[ChatGPT Token Tracker] Fetch intercept error:', err);
+    } catch {
+      console.error('[ChatGPT Token Tracker] Fetch intercept error');
     }
 
     return response;
   };
+
+  window.addEventListener?.('message', event => {
+    if (event.source === window && event.data?.type === 'CHATGPT_TOKEN_METER_SELECTION_CHANGED') {
+      refreshConversationReference();
+    }
+  });
 
   for (const method of ['pushState', 'replaceState']) {
     const original = window.history?.[method];

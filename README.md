@@ -80,11 +80,18 @@ values deduplicate; conflicts or invalid records do not supply a reference.
 The field's precise runtime semantics are unverified: this is not an official
 Plus context-window guarantee or per-session runtime telemetry. The panel shows
 mapping size relative to the catalog reference and "Runtime context unavailable".
-When no current snapshot contains the exact legacy slug `gpt-6-2-thinking`,
-the panel labels its previously observed 262,144 as a **Historical ChatGPT
-catalog reference**. A valid current exact value wins; invalid or conflicting
-records block that fallback. The historical value does not apply to
-`gpt-6-2-thinking-wm` or other slugs. API context limits are not used.
+For unified GPT-6.2 Sol Chat, the badge uses the current Thinking catalog
+value as a conversation management reference, including when using Instant.
+The original Instant entry is left intact. The policy checks only the exact
+Thinking entries `gpt-6-2-thinking` and `gpt-6-2-thinking-wm`: if both are
+present, their values must agree. Missing, invalid, or conflicting reference
+data yields Unknown, without falling back to the Instant or historical value.
+Work Sol (`gpt-6.2-sol-wm`) and other models still resolve independently.
+This policy does not imply a change to Instant's runtime capacity.
+
+The widget prefers explicit model-picker metadata when present, then the
+conversation's default model, then an assistant execution model if necessary.
+It does not guess a model from the displayed reasoning level.
 
 Personal overrides, trusted runtime metadata, and documented references take
 priority over the catalog; GPT-5.6's existing 272K documented reference is unchanged.
@@ -132,7 +139,7 @@ for s in 16 48 128; do rsvg-convert -w $s -h $s icons/icon.svg -o icons/icon$s.p
 - Tool/search usage reflects only countable tool content persisted in the active conversation mapping. Some ChatGPT tool executions may retain structural tool nodes without persisted text and can therefore contribute zero estimated tokens; this is not an extension bug.
 - DOM fallback is partial and may exclude history unloaded by ChatGPT. Unknown models and limits remain visibly unknown.
 - The extension depends on ChatGPT's internal response shape, which OpenAI can change without notice. If the badge stops updating, that is the likely cause.
-- Context references follow their labelled provenance: personal override, trusted runtime metadata, documented ChatGPT reference, current exact catalog reference, historical exact catalog reference, then inference; they may lag behind new model releases.
+- Outside the unified GPT-6.2 Sol policy, context references follow their labelled provenance: personal override, trusted runtime metadata, documented ChatGPT reference, current exact catalog reference, then inference; they may lag behind new model releases.
 
 ## References
 
