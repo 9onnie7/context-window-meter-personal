@@ -27,8 +27,9 @@ remain in page memory only and are never sent to another service.
 All of this happens in your browser tab, in memory, while the tab is open.
 
 The extension may also read ChatGPT's existing same-origin model catalog GET
-responses for reference metadata. It retains only valid ordinary Chat model slugs
-and their validated `max_tokens` reference values, plus the latest aggregate token statistics
+responses for reference metadata. It keeps Chat and Work snapshots separately,
+retaining only exact model slugs and validated `max_tokens` values or unusable
+record markers, plus the latest aggregate token statistics
 for display updates, in page memory. It does not initiate model catalog requests,
 persist or log the raw catalog, or send this metadata to another service.
 

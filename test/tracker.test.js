@@ -73,6 +73,7 @@ test('accepts exact Chat catalog references with validated max_tokens', async ()
   assert.equal(resolve('gpt-6-thinking', { modelSlug: 'other-model', contextWindowTokens: 1050000 }).limit, 262144);
   await h.respond('/backend-api/models', { models: [{ slug: 'gpt-6-sol-wm', max_tokens: 262144 }] });
   assert.equal(resolve('gpt-6-thinking').limit, 262144, 'Work catalogs cannot replace a Chat reference');
+  assert.equal(resolve('gpt-6-sol-wm').limit, 262144);
   for (const value of [null, 0, -1, 1.5, '262144', Number.MAX_SAFE_INTEGER + 1]) {
     await h.respond('/backend-api/models', { models: [{ slug: 'gpt-6-thinking', max_tokens: value, max_output_tokens: 128000 }] });
     assert.equal(resolve('gpt-6-thinking').limit, null);
@@ -89,7 +90,7 @@ test('accepts exact Chat catalog references with validated max_tokens', async ()
   assert.equal(h.updates.length, 0);
 });
 
-test('mixed Chat catalogs support future slugs and replace only with a recognizable Chat snapshot', async () => {
+test('mixed catalogs support future slugs and keep an independent Work snapshot', async () => {
   const h = catalogHarness();
   const resolve = h.window.__meterTestApi.resolveContextLimit;
   const gpt6 = { slug: 'gpt-6-thinking', max_tokens: 262144 };
@@ -98,13 +99,12 @@ test('mixed Chat catalogs support future slugs and replace only with a recogniza
   const work = { slug: 'gpt-6-2-sol-wm', max_tokens: 1050000 };
   const chat = { default_model_slug: 'gpt-6-2', models: [gpt6, gpt62, future, work] };
   await h.respond('/backend-api/models', chat);
-  for (const model of [gpt6, gpt62, future]) assert.equal(resolve(model.slug).limit, model.max_tokens);
-  for (const slug of [work.slug, 'gpt-6-2-instant', 'GPT-6-2-THINKING', 'gpt-50-unknown', 'gpt-5-7-thinking']) {
+  for (const model of [gpt6, gpt62, future, work]) assert.equal(resolve(model.slug).limit, model.max_tokens);
+  for (const slug of ['gpt-6-2-instant', 'GPT-6-2-THINKING', 'gpt-50-unknown', 'gpt-5-7-thinking']) {
     assert.equal(resolve(slug).limit, null);
   }
   for (const payload of [
-    { default_model_slug: work.slug, models: [work, { ...gpt62, max_tokens: 1 }] },
-    { models: [work, gpt62] },
+    { default_model_slug: work.slug, models: [work] },
     { models: [] },
     { models: null }
   ]) {
@@ -117,6 +117,47 @@ test('mixed Chat catalogs support future slugs and replace only with a recogniza
   assert.equal(resolve(gpt6.slug).limit, null, 'removed model is evicted');
   assert.equal(resolve(gpt62.slug).limit, null, 'duplicate including an invalid row is ambiguous');
   assert.equal(resolve(future.slug).limit, future.max_tokens);
+  assert.equal(resolve(work.slug).limit, work.max_tokens);
+});
+
+test('unified snapshots deduplicate, reject conflicts in either order, and support model switching', async () => {
+  for (const workFirst of [true, false]) {
+    const h = catalogHarness();
+    const resolve = h.window.__meterTestApi.resolveContextLimit;
+    const instant = { slug: 'gpt-6-2-instant', max_tokens: 52815 };
+    const workModels = ['gpt-6.3-astra-wm', 'gpt-6.2-sol-wm', 'gpt-6-2-thinking-wm', 'gpt-5.6-sol-wm']
+      .map(slug => ({ slug, max_tokens: 262144, is_work_mode_model: true }));
+    const [astra] = workModels;
+    const chat = { default_model_slug: instant.slug, models: [instant, astra, { ...astra }] };
+    const work = { default_model_slug: astra.slug, models: workModels };
+    const send = json => h.respond('/backend-api/models', json);
+    for (const payload of workFirst ? [work, chat] : [chat, work]) await send(payload);
+    for (const model of [instant, ...workModels]) assert.equal(resolve(model.slug).limit, model.max_tokens);
+    assert.equal(resolve('gpt-6-2-sol-wm').limit, null, 'no dot-to-hyphen alias');
+    await h.mapping(instant.slug);
+    assert.equal(h.updates.at(-1).limit, 52815);
+    await h.mapping('gpt-6-2-thinking-wm');
+    assert.equal(h.updates.at(-1).limit, 262144);
+    await send({ ...work, models: [{ ...astra, max_tokens: 200000 }] });
+    assert.equal(resolve(astra.slug).limit, null);
+    assert.equal(h.updates.at(-1).limit, null, 'removed Work model no longer resolves');
+    assert.equal(resolve(instant.slug).limit, 52815, 'Work replacement keeps the Chat snapshot');
+    await send({ ...work, models: [] });
+    assert.equal(resolve(astra.slug).limit, 262144, 'clearing Work leaves the matching Chat record');
+  }
+});
+
+test('historical reference is exact and never masks current invalid or conflicting rows', async () => {
+  const h = catalogHarness();
+  const resolve = h.window.__meterTestApi.resolveContextLimit;
+  const slug = 'gpt-6-2-thinking';
+  assert.equal(resolve(slug).limit, 262144);
+  assert.equal(resolve(slug).source, 'Historical ChatGPT catalog reference');
+  assert.equal(resolve(slug + '-wm').limit, null);
+  for (const [values, expected] of [[[280000], 280000], [[null], null], [[280000, 290000], null]]) {
+    await h.respond('/backend-api/models', { models: values.map(max_tokens => ({ slug, max_tokens })) });
+    assert.equal(resolve(slug).limit, expected);
+  }
 });
 
 test('catalog interception is same-origin GET JSON only and makes no additional requests', async () => {
@@ -143,8 +184,8 @@ test('catalog interception is same-origin GET JSON only and makes no additional 
 test('both catalog/mapping response orders reuse counts and refresh immediately without another fetch', async () => {
   for (const catalogFirst of [true, false]) {
     const h = catalogHarness();
-    const model = { slug: 'gpt-6-2-thinking', max_tokens: 262144 };
-    const catalog = { models: [model] };
+    const model = { slug: 'gpt-6-2-thinking-wm', max_tokens: 262144 };
+    const catalog = { default_model_slug: model.slug, models: [model] };
     if (catalogFirst) await h.respond('/backend-api/models', catalog);
     await h.mapping(model.slug);
     const before = h.updates.at(-1);
@@ -167,12 +208,12 @@ test('both catalog/mapping response orders reuse counts and refresh immediately 
     assert.equal(h.updates.length, catalogFirst ? 1 : 2, 'unchanged catalog does not duplicate updates');
     const count = h.updates.length;
     const other = { slug: 'future-chat-model', max_tokens: 400000 };
-    await h.respond('/backend-api/models', { models: [model, other] });
+    await h.respond('/backend-api/models', { ...catalog, models: [model, other] });
     assert.equal(h.updates.length, count, 'another model changing does not update the current UI');
-    await h.respond('/backend-api/models', { models: [{ ...model, max_tokens: 300000 }, other] });
+    await h.respond('/backend-api/models', { ...catalog, models: [{ ...model, max_tokens: 300000 }, other] });
     assert.equal(h.updates.length, count + 1);
     assert.equal(h.updates.at(-1).limit, 300000);
-    await h.respond('/backend-api/models', { models: [other] });
+    await h.respond('/backend-api/models', { ...catalog, models: [other] });
     assert.equal(h.updates.length, count + 2);
     assert.equal(h.updates.at(-1).limit, null);
     assert.deepEqual(h.updates.at(-1).breakdown, before.breakdown);
@@ -944,6 +985,11 @@ test('catalog panel labels reference semantics and retains overflow and Unknown 
     assert.match(panel.innerHTML, /Runtime context unavailable/);
     assert.doesNotMatch(panel.innerHTML, /100% used|0% left|High context pressure/);
   }
+  api.updateWidgetUI({ ...base, modelSlug: 'gpt-6-2-thinking',
+    limitSource: 'Historical ChatGPT catalog reference', limitConfidence: 'historical-catalog-reference' });
+  assert.match(panel.innerHTML, /Historical ChatGPT catalog reference: 262,144/);
+  assert.match(panel.innerHTML, /Runtime context unavailable/);
+  assert.doesNotMatch(panel.innerHTML, />ChatGPT model catalog · max_tokens</);
   const unknown = { ...base, limit: null, referenceExceeded: false, percentage: null, leftPercent: null, remainingTokens: null, limitSource: 'unknown', limitConfidence: 'unknown' };
   api.updateWidgetUI(unknown);
   assert.match(panel.innerHTML, /Context limit unknown · percentage unavailable/);

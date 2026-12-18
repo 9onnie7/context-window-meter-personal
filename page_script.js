@@ -38,7 +38,7 @@
   let inFlightConversationId = null;
   let sessionAuth = null;
   let sessionAuthPromise = null;
-  let catalogReferences = new Map();
+  const catalogSnapshots = new Map();
   let lastTokenUpdate = null;
 
   function estimateTokens(text) {
@@ -68,9 +68,21 @@
     if (Object.prototype.hasOwnProperty.call(DOCUMENTED_CHATGPT_REFERENCES, slug)) {
       return { limit: DOCUMENTED_CHATGPT_REFERENCES[slug], source: 'documented ChatGPT reference', confidence: 'documented' };
     }
-    const catalogLimit = catalogReferences.get(modelSlug);
-    if (catalogLimit != null) {
+    let catalogLimit;
+    for (const snapshot of catalogSnapshots.values()) {
+      if (!snapshot.has(modelSlug)) continue;
+      const limit = snapshot.get(modelSlug);
+      if (limit === null || (catalogLimit !== undefined && catalogLimit !== limit)) {
+        return { limit: null, source: 'unknown', confidence: 'unknown' };
+      }
+      catalogLimit = limit;
+    }
+    if (catalogLimit !== undefined) {
       return { limit: catalogLimit, source: 'ChatGPT model catalog · max_tokens', confidence: 'catalog-reference' };
+    }
+    // Observed for this exact slug before the Chat/Work catalog merge.
+    if (modelSlug === 'gpt-6-2-thinking') {
+      return { limit: 262144, source: 'Historical ChatGPT catalog reference', confidence: 'historical-catalog-reference' };
     }
     if (Object.prototype.hasOwnProperty.call(MODEL_CONTEXT_LIMITS, slug)) {
       return { limit: MODEL_CONTEXT_LIMITS[slug], source: 'known ChatGPT inferred', confidence: 'inferred' };
@@ -142,29 +154,23 @@
 
   function processModelCatalog(json) {
     if (!Array.isArray(json?.models)) return;
-    const slugs = json.models.map(model => model?.slug).filter(isCatalogSlug);
-    const isWorkSlug = slug => slug.toLowerCase().endsWith('-wm');
     const defaultSlug = json.default_model_slug;
-    if (Object.hasOwn(json, 'default_model_slug')) {
-      if (!isCatalogSlug(defaultSlug) || isWorkSlug(defaultSlug) ||
-          (json.models.length && !slugs.some(slug => !isWorkSlug(slug)))) return;
-    } else {
-      // Legacy models-only Chat catalogs have a Chat slug and no Work markers.
-      if (!slugs.length || slugs.some(isWorkSlug)) return;
-    }
+    const models = json.models.filter(model => isCatalogSlug(model?.slug));
+    if ((!models.length && json.models.length) ||
+        (Object.hasOwn(json, 'default_model_slug') && !isCatalogSlug(defaultSlug))) return;
+    const isWork = model => typeof model.is_work_mode_model === 'boolean'
+      ? model.is_work_mode_model : model.slug.toLowerCase().endsWith('-wm');
+    // A Chat default can coexist with Work rows; those rows still contribute exact references.
+    const work = defaultSlug ? defaultSlug.toLowerCase().endsWith('-wm') ||
+      models.some(model => model.slug === defaultSlug && model.is_work_mode_model === true)
+      : models.length > 0 && models.every(isWork);
+    if (!defaultSlug && !models.length) return; // No source to replace.
     const references = new Map();
-    const seen = new Set();
-    for (const model of json.models) {
-      const slug = model?.slug;
-      if (!isCatalogSlug(slug) || isWorkSlug(slug)) continue;
-      if (seen.has(slug)) {
-        references.delete(slug);
-      } else if (Number.isSafeInteger(model.max_tokens) && model.max_tokens > 0) {
-        references.set(slug, model.max_tokens);
-      }
-      seen.add(slug);
+    for (const { slug, max_tokens: value } of models) {
+      const limit = Number.isSafeInteger(value) && value > 0 ? value : null;
+      references.set(slug, references.has(slug) && references.get(slug) !== limit ? null : limit);
     }
-    catalogReferences = references;
+    catalogSnapshots.set(work ? 'work' : 'chat', references);
     // Reuse counts, never retain message text or refresh a conversation for catalog updates.
     if (!lastTokenUpdate ||
         lastTokenUpdate.conversationId !== extractConversationId() ||

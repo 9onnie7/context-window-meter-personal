@@ -68,23 +68,23 @@ is a documented ChatGPT product reference, **not** a per-session runtime limit
 and **not** the GPT-5.6 Sol API's 1.05M context window, which is API capability
 and is deliberately not used as the ChatGPT Web reference.
 
-### Dynamic ChatGPT model catalog references
+### Unified ChatGPT model catalog references
 
-In real Windows Chrome observations supplied by the user, the ordinary ChatGPT
-Chat model catalog reported `max_tokens: 262144` for both GPT-6 Thinking
-(`gpt-6-thinking`) and GPT-6.2 Thinking (`gpt-6-2-thinking`). Version 1.1.8 reads
-successful existing same-origin `/backend-api/models` GET responses and matches
-valid records by exact slug as **ChatGPT model catalog · max_tokens**
-(`catalog-reference`). The observed number is not a hardcoded fallback.
-Future Chat models can use this same path if the catalog structure remains
-compatible and the backend slug has a valid exact match.
+Version 1.1.9 reads existing same-origin `/backend-api/models` GET responses
+from Chat, Work, and mixed catalogs. Valid `max_tokens` values match exact
+slugs, including Work slugs, without aliases or a version allowlist. Future
+models can use the same path while the catalog schema remains compatible.
+Chat and Work snapshots replace their own source independently. Identical
+values deduplicate; conflicts or invalid records do not supply a reference.
 
 The field's precise runtime semantics are unverified: this is not an official
 Plus context-window guarantee or per-session runtime telemetry. The panel shows
 mapping size relative to the catalog reference and "Runtime context unavailable".
-Missing or invalid Chat catalog entries provide no catalog reference; without
-another existing resolver match the result is Unknown. Work/Codex catalogs,
-`*-wm` records, and API context limits are not used as Chat catalog references.
+When no current snapshot contains the exact legacy slug `gpt-6-2-thinking`,
+the panel labels its previously observed 262,144 as a **Historical ChatGPT
+catalog reference**. A valid current exact value wins; invalid or conflicting
+records block that fallback. The historical value does not apply to
+`gpt-6-2-thinking-wm` or other slugs. API context limits are not used.
 
 Personal overrides, trusted runtime metadata, and documented references take
 priority over the catalog; GPT-5.6's existing 272K documented reference is unchanged.
@@ -132,7 +132,7 @@ for s in 16 48 128; do rsvg-convert -w $s -h $s icons/icon.svg -o icons/icon$s.p
 - Tool/search usage reflects only countable tool content persisted in the active conversation mapping. Some ChatGPT tool executions may retain structural tool nodes without persisted text and can therefore contribute zero estimated tokens; this is not an extension bug.
 - DOM fallback is partial and may exclude history unloaded by ChatGPT. Unknown models and limits remain visibly unknown.
 - The extension depends on ChatGPT's internal response shape, which OpenAI can change without notice. If the badge stops updating, that is the likely cause.
-- Context references follow their labelled provenance: personal override, trusted runtime metadata, documented ChatGPT reference, exact model catalog reference, then inference; they may lag behind new model releases.
+- Context references follow their labelled provenance: personal override, trusted runtime metadata, documented ChatGPT reference, current exact catalog reference, historical exact catalog reference, then inference; they may lag behind new model releases.
 
 ## References
 

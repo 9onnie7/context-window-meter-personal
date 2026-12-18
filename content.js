@@ -455,8 +455,10 @@
 
     const state = contextState(currentData);
     const breakdown = currentData.breakdown || {};
-    const isCatalogReference = currentData.limitConfidence === 'catalog-reference';
-    const referenceLabel = isCatalogReference ? 'Catalog reference' : 'Reference window';
+    const isHistorical = currentData.limitConfidence === 'historical-catalog-reference';
+    const isCatalogReference = isHistorical || currentData.limitConfidence === 'catalog-reference';
+    const referenceLabel = isHistorical ? 'Historical ChatGPT catalog reference'
+      : isCatalogReference ? 'Catalog reference' : 'Reference window';
     const modelName = currentData.modelDisplayName || currentData.modelSlug || 'Unknown';
     const footer = currentData.dataSource === 'dom'
       ? 'Partial DOM estimate · may exclude unloaded history'
@@ -490,7 +492,7 @@
       headline = `
         <div class="gpt-token-headline">
           <span class="gpt-token-headline-pct" style="color: ${color};">${isCatalogReference ? `~${currentData.percentage.toFixed(1)}` : Math.round(currentData.percentage)}%</span>
-          <span class="gpt-token-headline-note">of ${isCatalogReference ? 'catalog reference' : 'reference'}</span>
+          <span class="gpt-token-headline-note">of ${isHistorical ? 'historical reference' : isCatalogReference ? 'catalog reference' : 'reference'}</span>
         </div>
       `;
       sub = `
@@ -502,7 +504,7 @@
         </div>
       `;
       if (isCatalogReference) sub += `
-        <div class="gpt-token-headline-sub">Catalog reference: ${formatNumber(currentData.limit)}</div>
+        <div class="gpt-token-headline-sub">${referenceLabel}: ${formatNumber(currentData.limit)}</div>
         <div class="gpt-token-headline-sub">Runtime context unavailable</div>
       `;
       if (warning) guardHtml = `<div class="gpt-token-guard" style="color: ${color};">${warning}</div>`;
@@ -525,7 +527,7 @@
 
       ${headline}
       ${sub}
-      ${isCatalogReference ? `<div class="gpt-token-headline-sub" title="${escapeHtml(CATALOG_REFERENCE_TOOLTIP)}">ChatGPT model catalog · max_tokens</div>` : ''}
+      ${isCatalogReference ? `<div class="gpt-token-headline-sub" title="${escapeHtml(CATALOG_REFERENCE_TOOLTIP)}">${isHistorical ? 'Previously observed catalog · max_tokens' : 'ChatGPT model catalog · max_tokens'}</div>` : ''}
       ${guardHtml}
       ${barHtml}
 
